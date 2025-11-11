@@ -1,0 +1,10 @@
+devices:
+- modbus:
+    url: plc1.acme.org:502     # device url (mandatory)
+  listen:
+    bind: 0:9000               # listening address (mandatory)
+- modbus:
+    url: plc2.acme.org:502
+  listen:
+    bind: 192.168.206.1:9001
+	

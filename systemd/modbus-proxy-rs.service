@@ -1,0 +1,11 @@
+[Unit]
+Description=ModBusProxyRs
+After=network.target
+ConditionPathExists=/etc/modbus-proxy-rs.yaml
+
+[Service]
+Restart=on-failure
+ExecStart=modbus-proxy-rs --config-file /etc/modbus-proxy-rs.yaml
+
+[Install]
+WantedBy=multi-user.target
