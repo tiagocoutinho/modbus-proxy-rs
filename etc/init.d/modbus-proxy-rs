@@ -1,0 +1,17 @@
+#!/bin/sh /etc/rc.common
+# Example script
+# Copyright (C) 2007 OpenWrt.org
+
+START=99
+
+start() {
+        killall modbus-proxy-rs
+        echo start modbus-proxy-rs now
+#        RUST_LOG=warn modbus-proxy-rs -c /etc/config/modbus-proxy-rs.yaml 2>&1 | logger -t modbus-proxy &
+#        RUST_LOG=debug modbus-proxy-rs -c /etc/config/modbus-proxy-rs.yaml 2>&1 | logger -t modbus-proxy &
+        RUST_LOG=info modbus-proxy-rs -c /etc/config/modbus-proxy-rs.yaml 2>&1 | logger -t modbus-proxy &
+}
+ 
+stop() {
+        echo stop modbus-proxy-rs listener                                                                                                                                                                                                     >
+        killall modbus-proxy-rs
