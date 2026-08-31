@@ -1,6 +1,8 @@
 #[macro_use]
 extern crate log;
 
+use std::time::Duration;
+
 use futures::future::join_all;
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
@@ -8,6 +10,19 @@ use tokio::net::{TcpListener, TcpStream};
 #[cfg(unix)]
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::timeout;
+
+/// Max time to wait for the modbus device to connect/respond before giving
+/// up and treating the connection as dead. Without this, an unresponsive
+/// device wedges the whole device-actor task forever, which in turn leaves
+/// every client task (and its socket) stuck and unable to notice the peer
+/// has closed the connection -> sockets pile up in CLOSE_WAIT.
+const DEVICE_IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Max time a client request is allowed to wait for a reply from the
+/// device actor (queueing time + device round trip). Prevents a stalled
+/// device from blocking client tasks (and their sockets) indefinitely.
+const CLIENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 // Use Jemalloc only for musl-64 bits platforms
 //#[cfg(all(target_env = "musl", target_pointer_width = "64"))]
@@ -33,6 +48,18 @@ type Result<T> = std::result::Result<T, Error>;
 type TcpReader = BufReader<tokio::net::tcp::OwnedReadHalf>;
 type TcpWriter = BufWriter<tokio::net::tcp::OwnedWriteHalf>;
 
+/// Run `fut` but fail with an error instead of hanging forever if it
+/// doesn't complete within `duration`. This is what lets callers treat a
+/// stall (e.g. an unresponsive modbus device) as an ordinary I/O error,
+/// which in turn drops the stream and closes the socket instead of
+/// leaving the owning task (and its fd) parked forever.
+async fn with_timeout<T>(duration: Duration, fut: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    match timeout(duration, fut).await {
+        Ok(result) => result,
+        Err(_) => Err(format!("timed out after {:?}", duration).into()),
+    }
+}
+
 fn frame_size(frame: &[u8]) -> Result<usize> {
     Ok(u16::from_be_bytes(frame[4..6].try_into()?) as usize)
 }
@@ -43,7 +70,10 @@ fn split_connection(stream: TcpStream) -> (TcpReader, TcpWriter) {
 }
 
 async fn create_connection(url: &str) -> Result<(TcpReader, TcpWriter)> {
-    let stream = TcpStream::connect(url).await?;
+    let stream = with_timeout(DEVICE_IO_TIMEOUT, async {
+        Ok(TcpStream::connect(url).await?)
+    })
+    .await?;
     stream.set_nodelay(true)?;
     Ok(split_connection(stream))
 }
@@ -107,9 +137,13 @@ impl Device {
 
     async fn raw_write_read(&mut self, frame: &Frame) -> Result<Frame> {
         let (reader, writer) = self.stream.as_mut().ok_or("no modbus connection")?;
-        writer.write_all(&frame).await?;
-        writer.flush().await?;
-        read_frame(reader).await
+        with_timeout(DEVICE_IO_TIMEOUT, async {
+            writer.write_all(&frame).await?;
+            writer.flush().await?;
+            Ok(())
+        })
+        .await?;
+        with_timeout(DEVICE_IO_TIMEOUT, read_frame(reader)).await
     }
 
     async fn write_read(&mut self, frame: &Frame) -> Result<Frame> {
@@ -203,11 +237,19 @@ impl Bridge {
 
     async fn handle_client(client: TcpStream, channel: ChannelTx) -> Result<()> {
         client.set_nodelay(true)?;
-        channel.send(Message::Connection).await?;
+        timeout(CLIENT_REQUEST_TIMEOUT, channel.send(Message::Connection)).await??;
 
         let result = Self::client_loop(client, &channel).await;
 
-        channel.send(Message::Disconnection).await?;
+        // Best-effort: by this point client_loop has already dropped its
+        // half of the socket, so a stall here can no longer cause
+        // CLOSE_WAIT, but we still bound it so the task itself doesn't
+        // leak forever if the device actor is wedged.
+        let _ = timeout(
+            CLIENT_REQUEST_TIMEOUT,
+            channel.send(Message::Disconnection),
+        )
+        .await;
 
         result
     }
@@ -216,8 +258,16 @@ impl Bridge {
         let (mut reader, mut writer) = split_connection(client);
         while let Ok(buf) = read_frame(&mut reader).await {
             let (tx, rx) = oneshot::channel();
-            channel.send(Message::Packet(buf, tx)).await?;
-            writer.write_all(&rx.await?).await?;
+            // Bounded send: if the device actor's queue is full (e.g. it's
+            // wedged talking to an unresponsive device) this errors out
+            // instead of blocking forever, so the loop exits and the
+            // socket gets dropped/closed below.
+            timeout(CLIENT_REQUEST_TIMEOUT, channel.send(Message::Packet(buf, tx))).await??;
+            // Bounded reply wait: same reasoning - a device that never
+            // answers must not be able to wedge this client's socket open
+            // indefinitely.
+            let reply = timeout(CLIENT_REQUEST_TIMEOUT, rx).await??;
+            writer.write_all(&reply).await?;
             writer.flush().await?;
         }
         Ok(())
